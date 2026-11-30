@@ -4,7 +4,7 @@ image:
   pullPolicy: IfNotPresent
 
 # To use Groq instead of a local Ollama:
-#   ollamaURL: https://api.groq.com/openai/v1
+#   ollamaURL: https://api.groq.com/openai   (no /v1: the operator appends it)
 #   ollamaModel: openai/gpt-oss-20b
 #   llmApiKey: <your-groq-key>
 ollamaURL: http://ollama:11434
