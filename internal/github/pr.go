@@ -43,11 +43,17 @@ var reportSections = []struct {
 	{"Root Cause & Recommended Fix", "synthesizer"},
 }
 
+// reportDir is the repository directory incident reports are committed to.
+const reportDir = "incidents"
+
 // OpenIncidentPR publishes a triage run's full report as a pull request
-// and returns its URL. Sections whose agent output is missing render as
+// and returns its URL. The report is committed to the incident branch as
+// incidents/<name>-<unix>.md first: GitHub rejects a PR whose head has no
+// commits beyond its base, and the file is what a reviewer merges to keep
+// the report. Sections whose agent output is missing render as
 // "_no output_" -- a partial report published beats a complete report
-// that never lands. CreateBranch tolerates the branch already existing,
-// so a retried reconcile reuses it instead of failing.
+// that never lands. Every step tolerates having already run, so a retried
+// reconcile reuses the branch, the commit and the PR instead of failing.
 func OpenIncidentPR(ctx context.Context, c PRClient, repo string, triage *incidentsv1alpha1.IncidentTriage) (string, error) {
 	// triage.Name is DNS-1123 (lowercase alphanumerics and dashes), so it
 	// needs no sanitizing for a git ref. The creation timestamp keeps
@@ -55,10 +61,18 @@ func OpenIncidentPR(ctx context.Context, c PRClient, repo string, triage *incide
 	branch := fmt.Sprintf("hivemind/incident-%s-%d", triage.Name, triage.CreationTimestamp.Unix())
 	title := fmt.Sprintf("[Hivemind] %s (%s)", triage.Spec.AlertName, triage.Spec.Severity)
 
+	body := reportBody(triage)
+	reportPath := fmt.Sprintf("%s/%s-%d.md", reportDir, triage.Name, triage.CreationTimestamp.Unix())
+
 	if err := c.CreateBranch(ctx, repo, baseBranch, branch); err != nil {
 		return "", fmt.Errorf("creating incident branch: %w", err)
 	}
-	url, err := c.CreatePR(ctx, repo, title, reportBody(triage), branch, baseBranch)
+	if err := c.CommitFile(ctx, repo, branch, reportPath,
+		fmt.Sprintf("docs(incident): add triage report for %s", triage.Spec.AlertName),
+		[]byte("# "+title+"\n\n"+body)); err != nil {
+		return "", fmt.Errorf("committing incident report: %w", err)
+	}
+	url, err := c.CreatePR(ctx, repo, title, body, branch, baseBranch)
 	if err != nil {
 		return "", fmt.Errorf("opening incident PR: %w", err)
 	}
@@ -78,9 +92,9 @@ func reportBody(triage *incidentsv1alpha1.IncidentTriage) string {
 		triage.Spec.AlertName, triage.Spec.Severity, triage.Spec.AffectedNamespace)
 	fmt.Fprintf(&b, "Started: %s\n", started)
 
-	// A PR only opens after an approval gate is passed, so its presence here
-	// means a human reviewed and approved this report before it was published.
-	if triage.Spec.RequireApproval {
+	// Claim human review only when the approval is recorded in status, never
+	// from the spec alone: requiring approval is not the same as having it.
+	if triage.Status.Approval == incidentsv1alpha1.ApprovalApproved {
 		fmt.Fprintf(&b, "\n> ✅ Reviewed and approved by a human before publishing.\n")
 	}
 
