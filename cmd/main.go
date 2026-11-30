@@ -241,15 +241,14 @@ func main() {
 		}
 	}
 
-	// Without a token the operator still runs end to end: the fake PR
-	// client records requests and returns a placeholder URL, so triage
-	// completes and the report stays inspectable in status.agentOutputs.
+	// Without a token the operator still runs end to end: the PR client
+	// stays nil, the controller records the PR as skipped, and the report
+	// stays inspectable in status.agentOutputs.
 	var prClient github.PRClient
 	if token := os.Getenv("GITHUB_TOKEN"); token != "" {
 		prClient = github.NewRESTClient(token)
 	} else {
-		setupLog.Info("GITHUB_TOKEN not set; incident PRs will not be opened on GitHub")
-		prClient = &github.FakePRClient{PRURL: "https://example.invalid/hivemind/pr"}
+		setupLog.Info("GITHUB_TOKEN not set; incident PRs will be skipped")
 	}
 
 	// Agents get the uncached API reader: they read once per incident,

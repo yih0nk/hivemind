@@ -195,6 +195,16 @@ func (r *IncidentTriageReconciler) reconcileTriaging(ctx context.Context, triage
 
 	// Pass 2: evidence persisted but not yet synthesized.
 	if _, ok := triage.Status.AgentOutputs[r.Reasoner.Name()]; !ok {
+		// Nothing to reason over: asking an LLM for a root cause here only
+		// invites a confident guess. Record a no-evidence report and stop.
+		if agents.NoEvidence(triage.Status.AgentOutputs) {
+			log.Info("No evidence gathered, skipping synthesis", "alert", triage.Spec.AlertName)
+			return ctrl.Result{}, r.patchStatus(ctx, triage, func(s *incidentsv1alpha1.IncidentTriageStatus) {
+				s.AgentOutputs[r.Reasoner.Name()] = agents.NoEvidenceSynthesis(triage)
+				s.Phase = incidentsv1alpha1.PhaseFailed
+				s.Message = "no evidence gathered (no pod logs or metrics); no root cause produced and no PR opened"
+			})
+		}
 		timeout := r.AgentTimeout
 		if timeout <= 0 {
 			timeout = agents.DefaultAgentTimeout
@@ -217,10 +227,21 @@ func (r *IncidentTriageReconciler) reconcileTriaging(ctx context.Context, triage
 					s.Message = "awaiting approval: annotate " + approvalAnnotation + "=approve|reject"
 				})
 			}
+			// The run requires approval but the reasoner finished without
+			// pausing. Fail closed: keep the report, publish nothing.
+			if triage.Spec.RequireApproval {
+				return ctrl.Result{}, r.failGate(ctx, triage, result.Report,
+					"reasoner completed without pausing for approval")
+			}
 			return ctrl.Result{}, r.patchStatus(ctx, triage, func(s *incidentsv1alpha1.IncidentTriageStatus) {
 				s.AgentOutputs[r.Reasoner.Name()] = result.Report
 				s.Message = "synthesis complete; publishing report"
 			})
+		}
+		// A gated run whose reasoner is missing or erroring must not fall
+		// through to publishing: there is nothing a human could have approved.
+		if triage.Spec.RequireApproval {
+			return ctrl.Result{}, r.failGate(ctx, triage, "", err.Error())
 		}
 		// A failed synthesis does not fail the run: the evidence is
 		// already gathered and persisted, and a partial report in a PR
@@ -231,10 +252,29 @@ func (r *IncidentTriageReconciler) reconcileTriaging(ctx context.Context, triage
 			fmt.Sprintf("publishing partial report: %v", err))
 	}
 
-	// Pass 3: full report persisted -- publish it (when a repo is
-	// configured) and leave Triaging.
+	// Pass 3: full report persisted -- publish it (when a repo and a
+	// GitHub client are configured) and leave Triaging.
+	//
+	// Last line of defense for the gate: whatever path led here, a gated
+	// run publishes only with a recorded human approval.
+	if triage.Spec.RequireApproval && triage.Status.Approval != incidentsv1alpha1.ApprovalApproved {
+		return ctrl.Result{}, r.failGate(ctx, triage, "", "no human approval recorded")
+	}
+
 	url := triage.Status.PRURL
-	if url == "" && triage.Spec.GithubRepo != "" {
+	skipped := ""
+	switch {
+	case url != "":
+	case triage.Spec.GithubRepo == "":
+		skipped = "no GitHub repo configured; PR skipped"
+	case r.PRClient == nil:
+		skipped = "no GitHub token configured; PR skipped"
+	}
+	if skipped != "" {
+		r.emitEvent(triage, corev1.EventTypeNormal, "PRSkipped", skipped)
+		log.Info("Skipped incident PR", "alert", triage.Spec.AlertName, "reason", skipped)
+	}
+	if url == "" && skipped == "" {
 		var err error
 		url, err = github.OpenIncidentPR(ctx, r.PRClient, triage.Spec.GithubRepo, triage)
 		if err != nil {
@@ -249,8 +289,8 @@ func (r *IncidentTriageReconciler) reconcileTriaging(ctx context.Context, triage
 		log.Info("incident PR opened", "alert", triage.Spec.AlertName, "url", url)
 	}
 	message := "incident report published"
-	if url == "" {
-		message = "no GitHub repo configured; skipping PR"
+	if skipped != "" {
+		message = skipped
 	}
 	return ctrl.Result{}, r.patchStatus(ctx, triage, func(s *incidentsv1alpha1.IncidentTriageStatus) {
 		s.PRURL = url
@@ -305,6 +345,7 @@ func (r *IncidentTriageReconciler) reconcileApproval(ctx context.Context, triage
 			s.AgentOutputs[r.Reasoner.Name()] = result.Report
 			s.ReasonerThreadID = ""
 			s.PendingProposal = ""
+			s.Approval = incidentsv1alpha1.ApprovalRejected
 			s.Phase = incidentsv1alpha1.PhaseRemediated
 			s.Message = "rejected by human; no PR opened"
 		})
@@ -319,8 +360,24 @@ func (r *IncidentTriageReconciler) reconcileApproval(ctx context.Context, triage
 		s.AgentOutputs[r.Reasoner.Name()] = result.Report
 		s.ReasonerThreadID = ""
 		s.PendingProposal = ""
+		s.Approval = incidentsv1alpha1.ApprovalApproved
 		s.Phase = incidentsv1alpha1.PhaseTriaging
 		s.Message = "approved; publishing report"
+	})
+}
+
+// failGate ends a run that requires approval but cannot get one: the phase
+// becomes Failed and nothing is published. A report the reasoner already
+// produced is kept in status so the work is not lost.
+func (r *IncidentTriageReconciler) failGate(ctx context.Context, triage *incidentsv1alpha1.IncidentTriage, report, reason string) error {
+	logf.FromContext(ctx).Info("Approval gate failed closed",
+		"alert", triage.Spec.AlertName, "reason", reason)
+	return r.patchStatus(ctx, triage, func(s *incidentsv1alpha1.IncidentTriageStatus) {
+		if report != "" {
+			s.AgentOutputs[r.Reasoner.Name()] = report
+		}
+		s.Phase = incidentsv1alpha1.PhaseFailed
+		s.Message = "approval required but not obtained (" + reason + "); no PR opened"
 	})
 }
 

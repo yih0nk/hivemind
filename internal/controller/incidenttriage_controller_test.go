@@ -35,6 +35,12 @@ import (
 	"github.com/yih0nk/hivemind/internal/reasoner"
 )
 
+// status.agentOutputs keys the suite asserts on.
+const (
+	logKey   = "logtriage"
+	synthKey = reasoner.SynthesizerKey
+)
+
 // stubAgent stands in for real agents: the controller suite verifies the
 // phase machine and dispatcher wiring, not agent internals, which have
 // their own tests in internal/agents.
@@ -48,6 +54,43 @@ func (s stubAgent) Name() string { return s.name }
 
 func (s stubAgent) Run(context.Context, *incidentsv1alpha1.IncidentTriage) (string, error) {
 	return s.output, s.err
+}
+
+// completingReasoner finishes without ever pausing, whatever the spec asks:
+// the shape of a reasoner (or an older brain) that ignores the approval gate.
+type completingReasoner struct{}
+
+func (completingReasoner) Name() string { return reasoner.SynthesizerKey }
+
+func (completingReasoner) Synthesize(context.Context, *incidentsv1alpha1.IncidentTriage) (reasoner.Result, error) {
+	return reasoner.Result{Status: reasoner.StatusCompleted, Report: `{"rootCause":"unreviewed"}`}, nil
+}
+
+func (completingReasoner) Resume(context.Context, string, bool, string) (reasoner.Result, error) {
+	return reasoner.Result{}, fmt.Errorf("never paused")
+}
+
+// failingReasoner stands in for a brain that is down.
+type failingReasoner struct{}
+
+func (failingReasoner) Name() string { return reasoner.SynthesizerKey }
+
+func (failingReasoner) Synthesize(context.Context, *incidentsv1alpha1.IncidentTriage) (reasoner.Result, error) {
+	return reasoner.Result{}, fmt.Errorf("calling brain: connection refused")
+}
+
+func (failingReasoner) Resume(context.Context, string, bool, string) (reasoner.Result, error) {
+	return reasoner.Result{}, fmt.Errorf("calling brain: connection refused")
+}
+
+// calledAgent records whether it ran at all.
+type calledAgent struct{ called *bool }
+
+func (calledAgent) Name() string { return reasoner.SynthesizerKey }
+
+func (c calledAgent) Run(context.Context, *incidentsv1alpha1.IncidentTriage) (string, error) {
+	*c.called = true
+	return `{"rootCause":"invented"}`, nil
 }
 
 // stubReasoner drives the approval-gate paths: Synthesize pauses, Resume
@@ -97,11 +140,11 @@ var _ = Describe("IncidentTriage Controller", func() {
 				Recorder: events.NewFakeRecorder(32),
 				Dispatcher: &agents.Dispatcher{
 					Agents: []agents.Agent{
-						stubAgent{name: "logtriage", output: `{"likelyCause":"stub"}`},
+						stubAgent{name: logKey, output: `{"likelyCause":"stub"}`},
 					},
 				},
 				Reasoner: reasoner.NewInProcess(
-					stubAgent{name: "synthesizer", output: `{"rootCause":"stub"}`},
+					stubAgent{name: synthKey, output: `{"rootCause":"stub"}`},
 				),
 				PRClient: &github.FakePRClient{PRURL: "https://github.com/acme/runbooks/pull/1"},
 			}
@@ -155,8 +198,8 @@ var _ = Describe("IncidentTriage Controller", func() {
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
 			Expect(updated.Finalizers).To(ContainElement(cleanupFinalizer))
 			Expect(updated.Status.Phase).To(Equal(incidentsv1alpha1.PhaseRemediated))
-			Expect(updated.Status.AgentOutputs).To(HaveKeyWithValue("logtriage", `{"likelyCause":"stub"}`))
-			Expect(updated.Status.AgentOutputs).To(HaveKeyWithValue("synthesizer", `{"rootCause":"stub"}`))
+			Expect(updated.Status.AgentOutputs).To(HaveKeyWithValue(logKey, `{"likelyCause":"stub"}`))
+			Expect(updated.Status.AgentOutputs).To(HaveKeyWithValue(synthKey, `{"rootCause":"stub"}`))
 			Expect(updated.Status.PRURL).To(Equal("https://github.com/acme/runbooks/pull/1"))
 			Expect(updated.Status.StartTime).NotTo(BeNil())
 			Expect(updated.Status.CompletionTime).NotTo(BeNil())
@@ -165,7 +208,7 @@ var _ = Describe("IncidentTriage Controller", func() {
 
 		It("should publish a partial report when synthesis fails", func() {
 			controllerReconciler.Reasoner = reasoner.NewInProcess(stubAgent{
-				name: "synthesizer",
+				name: synthKey,
 				err:  fmt.Errorf("ollama unreachable"),
 			})
 
@@ -179,8 +222,8 @@ var _ = Describe("IncidentTriage Controller", func() {
 			updated := &incidentsv1alpha1.IncidentTriage{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, updated)).To(Succeed())
 			Expect(updated.Status.Phase).To(Equal(incidentsv1alpha1.PhaseRemediated))
-			Expect(updated.Status.AgentOutputs).To(HaveKey("logtriage"))
-			Expect(updated.Status.AgentOutputs).NotTo(HaveKey("synthesizer"))
+			Expect(updated.Status.AgentOutputs).To(HaveKey(logKey))
+			Expect(updated.Status.AgentOutputs).NotTo(HaveKey(synthKey))
 			Expect(updated.Status.PRURL).To(Equal("https://github.com/acme/runbooks/pull/1"))
 		})
 
@@ -218,9 +261,119 @@ var _ = Describe("IncidentTriage Controller", func() {
 			done := &incidentsv1alpha1.IncidentTriage{}
 			Expect(k8sClient.Get(ctx, typeNamespacedName, done)).To(Succeed())
 			Expect(done.Status.Phase).To(Equal(incidentsv1alpha1.PhaseRemediated))
-			Expect(done.Status.AgentOutputs).To(HaveKeyWithValue("synthesizer", `{"rootCause":"resumed"}`))
+			Expect(done.Status.AgentOutputs).To(HaveKeyWithValue(synthKey, `{"rootCause":"resumed"}`))
 			Expect(done.Status.PRURL).To(Equal("https://github.com/acme/runbooks/pull/1"))
 			Expect(done.Status.ReasonerThreadID).To(BeEmpty())
+			Expect(done.Status.Approval).To(Equal(incidentsv1alpha1.ApprovalApproved))
+		})
+
+		requireApproval := func() {
+			cur := &incidentsv1alpha1.IncidentTriage{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, cur)).To(Succeed())
+			cur.Spec.RequireApproval = true
+			Expect(k8sClient.Update(ctx, cur)).To(Succeed())
+		}
+
+		// expectGateClosed asserts a gated run ended without publishing
+		// anything: Failed, no PR URL, and not one call to the code host.
+		expectGateClosed := func() *incidentsv1alpha1.IncidentTriage {
+			done := &incidentsv1alpha1.IncidentTriage{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, done)).To(Succeed())
+			Expect(done.Status.Phase).To(Equal(incidentsv1alpha1.PhaseFailed))
+			Expect(done.Status.Message).To(ContainSubstring("approval required but not obtained"))
+			Expect(done.Status.Message).To(ContainSubstring("no PR opened"))
+			Expect(done.Status.PRURL).To(BeEmpty())
+			Expect(done.Status.Approval).To(BeEmpty())
+			Expect(done.Status.CompletionTime).NotTo(BeNil())
+
+			fake := controllerReconciler.PRClient.(*github.FakePRClient)
+			Expect(fake.Branches()).To(BeEmpty())
+			Expect(fake.Commits()).To(BeEmpty())
+			Expect(fake.PRs()).To(BeEmpty())
+			return done
+		}
+
+		It("should fail closed when approval is required but no brain is configured", func() {
+			// The default in-process reasoner cannot pause. Before the fix
+			// this run opened a PR that claimed a human had approved it.
+			requireApproval()
+			reconcileN(8)
+
+			done := expectGateClosed()
+			Expect(done.Status.AgentOutputs).To(HaveKey(logKey))
+			Expect(done.Status.AgentOutputs).NotTo(HaveKey(synthKey))
+		})
+
+		It("should fail closed when approval is required and the brain errors", func() {
+			controllerReconciler.Reasoner = failingReasoner{}
+			requireApproval()
+			reconcileN(8)
+
+			done := expectGateClosed()
+			Expect(done.Status.Message).To(ContainSubstring("connection refused"))
+		})
+
+		It("should fail closed when the reasoner completes without pausing", func() {
+			controllerReconciler.Reasoner = completingReasoner{}
+			requireApproval()
+			reconcileN(8)
+
+			done := expectGateClosed()
+			// The unreviewed report is kept for inspection, just not published.
+			Expect(done.Status.AgentOutputs).To(HaveKeyWithValue(synthKey, `{"rootCause":"unreviewed"}`))
+		})
+
+		It("should not publish a gated run that reaches the PR pass without a recorded approval", func() {
+			// Force the state the gate must never allow: a gated run sitting
+			// in Triaging with a synthesis already stored and no approval.
+			requireApproval()
+			reconcileN(3) // finalizer -> Pending -> Triaging
+			cur := &incidentsv1alpha1.IncidentTriage{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, cur)).To(Succeed())
+			Expect(cur.Status.Phase).To(Equal(incidentsv1alpha1.PhaseTriaging))
+			cur.Status.AgentOutputs = map[string]string{
+				logKey:   `{"likelyCause":"stub"}`,
+				synthKey: `{"rootCause":"smuggled"}`,
+			}
+			Expect(k8sClient.Status().Update(ctx, cur)).To(Succeed())
+
+			reconcileN(4)
+			expectGateClosed()
+		})
+
+		It("should record a no-evidence report instead of a root cause", func() {
+			called := false
+			controllerReconciler.Dispatcher = &agents.Dispatcher{Agents: []agents.Agent{
+				stubAgent{name: logKey, output: `{"agent":"logtriage","status":"no_evidence","summary":"no pods matched"}`},
+				stubAgent{name: "metricscorrelator", output: `{"error":"prometheus unreachable"}`},
+				stubAgent{name: "runbooklookup", output: `{"matches":[{"name":"OOMKill","score":1}]}`},
+			}}
+			controllerReconciler.Reasoner = reasoner.NewInProcess(calledAgent{called: &called})
+			reconcileN(8)
+
+			done := &incidentsv1alpha1.IncidentTriage{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, done)).To(Succeed())
+			Expect(called).To(BeFalse(), "the reasoner must not be asked to explain nothing")
+			Expect(done.Status.Phase).To(Equal(incidentsv1alpha1.PhaseFailed))
+			Expect(done.Status.Message).To(ContainSubstring("no evidence gathered"))
+			Expect(done.Status.AgentOutputs[synthKey]).To(ContainSubstring(`"status":"no_evidence"`))
+			Expect(done.Status.AgentOutputs[synthKey]).To(ContainSubstring(`"rootCause":""`))
+			Expect(done.Status.PRURL).To(BeEmpty())
+			Expect(controllerReconciler.PRClient.(*github.FakePRClient).PRs()).To(BeEmpty())
+		})
+
+		It("should record the PR as skipped when no GitHub client is configured", func() {
+			controllerReconciler.PRClient = nil
+			reconcileN(8)
+
+			done := &incidentsv1alpha1.IncidentTriage{}
+			Expect(k8sClient.Get(ctx, typeNamespacedName, done)).To(Succeed())
+			Expect(done.Status.Phase).To(Equal(incidentsv1alpha1.PhaseRemediated))
+			Expect(done.Status.PRURL).To(BeEmpty())
+			Expect(done.Status.AgentOutputs).To(HaveKey(synthKey))
+
+			recorder := controllerReconciler.Recorder.(*events.FakeRecorder)
+			Eventually(recorder.Events).Should(Receive(ContainSubstring("PRSkipped")))
 		})
 
 		It("should end without a PR when the proposal is rejected", func() {
