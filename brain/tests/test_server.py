@@ -100,5 +100,22 @@ def test_gated_triage_then_resume_reject():
 
 
 def test_resume_unknown_thread_conflicts():
-    resp = client.post("/resume", json={"thread_id": "does-not-exist"})
+    resp = client.post(
+        "/resume", json={"thread_id": "does-not-exist", "action": "approve"}
+    )
     assert resp.status_code == 409
+
+
+def test_resume_without_action_is_refused_and_run_stays_paused():
+    # A resume that does not state the decision must not count as approval.
+    start = client.post("/triage", json=_oom_request(require_approval=True)).json()
+    thread_id = start["thread_id"]
+
+    for bad in ({"thread_id": thread_id}, {"thread_id": thread_id, "action": "yes"}):
+        resp = client.post("/resume", json=bad)
+        assert resp.status_code == 422
+
+    # Still paused: an explicit decision can resume it afterwards.
+    done = client.post("/resume", json={"thread_id": thread_id, "action": "reject"})
+    assert done.status_code == 200
+    assert done.json()["approved"] is False

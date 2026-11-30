@@ -7,7 +7,7 @@ root-cause report to drop into the remediation PR.
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
@@ -70,5 +70,9 @@ class TriageResponse(BaseModel):
 
 class ResumeRequest(BaseModel):
     thread_id: str = Field(..., description="thread_id from an awaiting_approval response.")
-    action: str = Field("approve", description="'approve' or 'reject'.")
+    # Required, with no default: a resume that does not say what the human
+    # decided must be refused, not treated as an approval.
+    action: Literal["approve", "reject"] = Field(
+        ..., description="The human decision: 'approve' or 'reject'."
+    )
     note: str = Field("", description="Optional reviewer note, recorded on the report.")

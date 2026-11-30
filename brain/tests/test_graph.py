@@ -116,6 +116,18 @@ def test_resume_reject_marks_not_approved():
     assert final["report"]["approved"] is False
 
 
+def test_resume_without_explicit_approve_is_a_rejection():
+    # Fail closed: a missing, empty or unrecognized action never approves.
+    settings = _settings()
+    for decision in ({"note": "forgot the action"}, {"action": ""}, {"action": "ok"}):
+        graph = build_graph(settings, model=MockChatModel())
+        cfg = _cfg()
+        graph.invoke(initial_state(INCIDENT, settings, require_approval=True), cfg)
+
+        final = graph.invoke(Command(resume=decision), cfg)
+        assert final["report"]["approved"] is False, decision
+
+
 def test_non_gated_run_never_interrupts():
     settings = _settings()
     graph = build_graph(settings, model=MockChatModel())
