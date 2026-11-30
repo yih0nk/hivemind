@@ -55,12 +55,12 @@ func TestRunbookLookupAgentRun(t *testing.T) {
 		{
 			name: "alert matches one of three runbooks",
 			objects: []client.Object{runbookConfigMap(map[string]string{
-				"OOMKill":          "Pod was killed by the OOM killer. Check memory limits and recent deploys.",
-				"CrashLoopBackOff": "Container crashes on start, kubelet backs off restarting the crash loop.",
-				"HighErrorRate":    "Elevated HTTP 5xx usually means a bad deploy or dependency outage.",
+				"OOMKill":        "Pod was killed by the OOM killer. Check memory limits and recent deploys.",
+				crashLoopBackOff: "Container crashes on start, kubelet backs off restarting the crash loop.",
+				"HighErrorRate":  "Elevated HTTP 5xx usually means a bad deploy or dependency outage.",
 			})},
 			alertName:    "KubePodCrashLooping",
-			wantTopName:  "CrashLoopBackOff",
+			wantTopName:  crashLoopBackOff,
 			wantTopScore: 2, // "crash" appears, and "kube" matches inside "kubelet"
 			wantMatches:  2,
 		},

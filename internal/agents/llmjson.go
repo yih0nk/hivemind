@@ -34,15 +34,8 @@ func decodeReport[T any](raw, agentName string) (string, error) {
 		err = json.Unmarshal([]byte(report), &parsed)
 	}
 	if err != nil {
-		soft, mErr := json.Marshal(map[string]string{
-			"agent":   agentName,
-			"status":  "error",
-			"summary": fmt.Sprintf("llm returned malformed JSON: %v", err),
-		})
-		if mErr != nil {
-			return "", fmt.Errorf("marshaling soft error: %w", mErr)
-		}
-		return string(soft), nil
+		return statusReport(agentName, statusSoftError,
+			fmt.Sprintf("llm returned malformed JSON: %v", err))
 	}
 	return report, nil
 }
