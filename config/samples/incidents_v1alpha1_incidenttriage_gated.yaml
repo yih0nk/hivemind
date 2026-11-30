@@ -8,9 +8,12 @@ metadata:
 spec:
   alertName: CheckoutOOMKilled
   severity: critical
-  affectedNamespace: default
+  # Points at the chaos workload (config/samples/chaos/crashloop.yaml) so the
+  # run has real pod logs to reason over; a triage that finds no evidence
+  # fails instead of pausing with an invented proposal.
+  affectedNamespace: hivemind-test
   affectedPodSelector:
-    app: checkout
+    app: chaos-crashloop
   prometheusURL: http://prometheus.monitoring.svc:9090
   githubRepo: yih0nk/hivemind
   # Pause for a human decision before finalizing / opening a PR.

@@ -22,6 +22,11 @@ NS=default
 DECISION="${DECISION:-approve}"
 TIMEOUT="${HIVEMIND_APPROVAL_TIMEOUT:-120}"
 
+echo "==> Deploying the crashlooping workload the triage investigates"
+kubectl apply -f config/samples/chaos/crashloop.yaml
+echo "==> Waiting 10s for the pod to start crashlooping"
+sleep 10
+
 echo "==> Filing a gated IncidentTriage"
 kubectl apply -f config/samples/incidents_v1alpha1_incidenttriage_gated.yaml
 
