@@ -82,6 +82,26 @@ func TestOpenIncidentPR(t *testing.T) {
 		t.Errorf("branch call = %q, want %q", branches[0], want)
 	}
 
+	// The report is committed to the incident branch before the PR opens:
+	// a branch with no commits beyond main cannot be turned into a PR.
+	commits := fake.Commits()
+	if len(commits) != 1 {
+		t.Fatalf("got %d CommitFile calls, want 1", len(commits))
+	}
+	commit := commits[0]
+	wantPath := fmt.Sprintf("incidents/%s-%d.md", triage.Name, triage.CreationTimestamp.Unix())
+	if commit.Repo != testRepo || commit.Branch != wantBranch || commit.Path != wantPath {
+		t.Errorf("commit = %s %s %s, want %s %s %s",
+			commit.Repo, commit.Branch, commit.Path, testRepo, wantBranch, wantPath)
+	}
+	if !strings.HasPrefix(commit.Content, "# [Hivemind] PodCrashLooping (critical)\n") ||
+		!strings.Contains(commit.Content, `"rootCause": "memory leak"`) {
+		t.Errorf("committed report missing title or findings:\n%s", commit.Content)
+	}
+	if commit.Message != "docs(incident): add triage report for PodCrashLooping" {
+		t.Errorf("commit message = %q", commit.Message)
+	}
+
 	prs := fake.PRs()
 	if len(prs) != 1 {
 		t.Fatalf("got %d CreatePR calls, want 1", len(prs))
@@ -114,6 +134,7 @@ func TestOpenIncidentPRNotesHumanApproval(t *testing.T) {
 	fake := &FakePRClient{PRURL: "https://github.com/yihan/incident-reports/pull/8"}
 	triage := incidentFixture(fullOutputs())
 	triage.Spec.RequireApproval = true
+	triage.Status.Approval = incidentsv1alpha1.ApprovalApproved
 
 	if _, err := OpenIncidentPR(t.Context(), fake, testRepo, triage); err != nil {
 		t.Fatalf("OpenIncidentPR() unexpected error: %v", err)
@@ -122,6 +143,38 @@ func TestOpenIncidentPRNotesHumanApproval(t *testing.T) {
 	body := fake.PRs()[0].Body
 	if !strings.Contains(body, "approved by a human") {
 		t.Errorf("body should note human approval:\n%s", body)
+	}
+}
+
+func TestOpenIncidentPRNeverClaimsApprovalThatWasNotRecorded(t *testing.T) {
+	// Requiring approval is not having it: only a recorded Approved decision
+	// may put the claim in a published report.
+	for _, decision := range []incidentsv1alpha1.ApprovalDecision{"", incidentsv1alpha1.ApprovalRejected} {
+		fake := &FakePRClient{PRURL: "https://github.com/yihan/incident-reports/pull/10"}
+		triage := incidentFixture(fullOutputs())
+		triage.Spec.RequireApproval = true
+		triage.Status.Approval = decision
+
+		if _, err := OpenIncidentPR(t.Context(), fake, testRepo, triage); err != nil {
+			t.Fatalf("OpenIncidentPR() unexpected error: %v", err)
+		}
+		for _, text := range []string{fake.PRs()[0].Body, fake.Commits()[0].Content} {
+			if strings.Contains(text, "approved by a human") {
+				t.Errorf("approval %q: report claims human approval:\n%s", decision, text)
+			}
+		}
+	}
+}
+
+func TestOpenIncidentPRCommitFailure(t *testing.T) {
+	fake := &FakePRClient{CommitErr: errors.New("contents API down")}
+	triage := incidentFixture(fullOutputs())
+
+	if _, err := OpenIncidentPR(t.Context(), fake, testRepo, triage); err == nil || !strings.Contains(err.Error(), "contents API down") {
+		t.Fatalf("err = %v, want containing %q", err, "contents API down")
+	}
+	if prs := fake.PRs(); len(prs) != 0 {
+		t.Errorf("CreatePR called %d times after commit failure, want 0", len(prs))
 	}
 }
 

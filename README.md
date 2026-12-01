@@ -80,7 +80,10 @@ kubectl annotate incidenttriage checkout-oom-gated \
 
 Approve → the run resumes, opens the PR (its body notes the human review), and
 reaches `Remediated`. Reject → it ends `Remediated` with the report recorded and
-**no PR**. Requires the brain (the in-process synthesizer cannot pause).
+**no PR**. Requires the brain (the in-process synthesizer cannot pause): a
+gated run with no brain configured, or with the brain unreachable, ends `Failed`
+and opens no PR rather than publishing unreviewed. The decision is recorded in
+`status.approval`, and a PR only says it was human-approved when that is `Approved`.
 `hack/approve-incident.sh` runs the whole flow end to end.
 
 ## Quickstart
@@ -111,11 +114,14 @@ Prerequisites: Go 1.26+, kubectl, [kind](https://kind.sigs.k8s.io/), Helm 3, and
    Or against Groq instead of local Ollama:
 
    ```sh
-   HIVEMIND_OLLAMA_URL=https://api.groq.com/openai/v1 \
-   HIVEMIND_OLLAMA_MODEL=llama-3.1-70b-versatile \
+   HIVEMIND_OLLAMA_URL=https://api.groq.com/openai \
+   HIVEMIND_OLLAMA_MODEL=openai/gpt-oss-20b \
    HIVEMIND_LLM_API_KEY=<your-groq-key> \
    HIVEMIND_AGENT_TIMEOUT_SECONDS=30 make run
    ```
+
+   The URL is the provider's base *without* `/v1`: the operator appends
+   `/v1/chat/completions` itself.
 
 4. Simulate an incident (or run `hack/simulate-incident.sh` to do all of this in one step):
 
@@ -174,6 +180,8 @@ All configuration is via environment variables:
 
 - Ollama must be reachable from the operator pod; `localhost:11434` works for `make run` but not in-cluster unless Ollama is deployed as a Service.
 - A dead Ollama sets `phase=Failed` (by design — triage without an LLM is not useful).
+- A run that finds no evidence (no pods match the selector, or none have readable logs, and Prometheus returns nothing) also sets `phase=Failed` with a `no_evidence` report and opens no PR — it does not ask the LLM to guess.
+- Incident PRs add `incidents/<name>-<timestamp>.md` to the target repo; the token needs `contents: write` and `pull requests: write` on it. Without `GITHUB_TOKEN` the PR is recorded as skipped.
 
 ## License
 

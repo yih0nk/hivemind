@@ -347,8 +347,10 @@ def approval_gate(state: TriageState) -> dict[str, Any]:
             "iterations": int(state.get("iterations", 0)),
         }
     )
+    # Fail closed: only an explicit "approve" approves. A missing, empty or
+    # unrecognized action is a rejection, never a silent yes.
     decision = decision or {}
-    approved = str(decision.get("action", "approve")).lower() == "approve"
+    approved = str(decision.get("action", "")).strip().lower() == "approve"
     return {
         "approved": approved,
         "decision": decision,

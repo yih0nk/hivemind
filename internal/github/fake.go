@@ -31,18 +31,30 @@ type PRRequest struct {
 	Base  string
 }
 
-// FakePRClient is a test double recording every branch and PR request.
+// CommitRequest records one CommitFile invocation.
+type CommitRequest struct {
+	Repo    string
+	Branch  string
+	Path    string
+	Message string
+	Content string
+}
+
+// FakePRClient is a test double recording every branch, commit and PR request.
 type FakePRClient struct {
 	// PRURL is returned by CreatePR when Err is nil.
 	PRURL string
-	// Err, when set, is returned by both methods.
+	// Err, when set, is returned by every method.
 	Err error
 	// BranchErr, when set, is returned by CreateBranch only, so tests
 	// can fail branch creation while leaving CreatePR healthy.
 	BranchErr error
+	// CommitErr, when set, is returned by CommitFile only.
+	CommitErr error
 
 	mu       sync.Mutex
 	branches []string // "repo base branch"
+	commits  []CommitRequest
 	prs      []PRRequest
 }
 
@@ -54,6 +66,18 @@ func (f *FakePRClient) CreateBranch(_ context.Context, repo, base, branch string
 	f.mu.Unlock()
 	if f.BranchErr != nil {
 		return f.BranchErr
+	}
+	return f.Err
+}
+
+func (f *FakePRClient) CommitFile(_ context.Context, repo, branch, path, message string, content []byte) error {
+	f.mu.Lock()
+	f.commits = append(f.commits, CommitRequest{
+		Repo: repo, Branch: branch, Path: path, Message: message, Content: string(content),
+	})
+	f.mu.Unlock()
+	if f.CommitErr != nil {
+		return f.CommitErr
 	}
 	return f.Err
 }
@@ -74,6 +98,15 @@ func (f *FakePRClient) Branches() []string {
 	defer f.mu.Unlock()
 	out := make([]string, len(f.branches))
 	copy(out, f.branches)
+	return out
+}
+
+// Commits returns a copy of every recorded CommitFile call.
+func (f *FakePRClient) Commits() []CommitRequest {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]CommitRequest, len(f.commits))
+	copy(out, f.commits)
 	return out
 }
 

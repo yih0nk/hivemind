@@ -40,9 +40,18 @@ func NewInProcess(agent agents.Agent) InProcess {
 
 func (i InProcess) Name() string { return i.Agent.Name() }
 
-// Synthesize runs the agent in one pass. It cannot pause, so it ignores
-// RequireApproval and always returns a completed result.
+// ErrApprovalUnsupported is returned when a run requires human approval but
+// the reasoner cannot pause for one.
+var ErrApprovalUnsupported = errors.New(
+	"reasoner cannot pause for approval; set HIVEMIND_REASONER_URL to use the brain")
+
+// Synthesize runs the agent in one pass. It cannot pause, so a run that
+// requires approval is refused before any LLM call rather than completed
+// without the gate.
 func (i InProcess) Synthesize(ctx context.Context, triage *incidentsv1alpha1.IncidentTriage) (Result, error) {
+	if triage.Spec.RequireApproval {
+		return Result{}, ErrApprovalUnsupported
+	}
 	report, err := i.Agent.Run(ctx, triage)
 	if err != nil {
 		return Result{}, err

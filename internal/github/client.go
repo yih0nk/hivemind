@@ -21,23 +21,33 @@ package github
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 )
 
-// PRClient is everything Hivemind needs from a code host: a branch to
-// put the root-cause report on, and a PR to publish it.
+// PRClient is everything Hivemind needs from a code host: a branch, a
+// commit putting the root-cause report on it, and a PR to publish it.
 type PRClient interface {
 	// CreateBranch creates branch in repo ("owner/name") pointing at the
 	// current head of base. Creating a branch that already exists is not
 	// an error, so retried reconciles stay idempotent.
 	CreateBranch(ctx context.Context, repo, base, branch string) error
 
-	// CreatePR opens a pull request from head into base and returns its URL.
+	// CommitFile commits content at path on branch. GitHub refuses a PR
+	// whose head has no commits beyond its base, so this is what makes the
+	// PR openable at all. A path that already exists on the branch is left
+	// as is, so retried reconciles stay idempotent.
+	CommitFile(ctx context.Context, repo, branch, path, message string, content []byte) error
+
+	// CreatePR opens a pull request from head into base and returns its
+	// URL. When an open PR for head already exists, its URL is returned.
 	CreatePR(ctx context.Context, repo, title, body, head, base string) (string, error)
 }
 
@@ -83,6 +93,27 @@ func (c *RESTClient) CreateBranch(ctx context.Context, repo, base, branch string
 	return nil
 }
 
+func (c *RESTClient) CommitFile(ctx context.Context, repo, branch, path, message string, content []byte) error {
+	contentsPath := fmt.Sprintf("/repos/%s/contents/%s", repo, escapePath(path))
+
+	// Already committed by an earlier reconcile: nothing to do. Any other
+	// lookup failure (including 404, the normal case) falls through to the
+	// write, which reports the real error if there is one.
+	if err := c.do(ctx, http.MethodGet, contentsPath+"?ref="+url.QueryEscape(branch), nil, nil); err == nil {
+		return nil
+	}
+
+	err := c.do(ctx, http.MethodPut, contentsPath, map[string]string{
+		"message": message,
+		"content": base64.StdEncoding.EncodeToString(content),
+		"branch":  branch,
+	}, nil)
+	if err != nil {
+		return fmt.Errorf("committing %s to %s: %w", path, branch, err)
+	}
+	return nil
+}
+
 func (c *RESTClient) CreatePR(ctx context.Context, repo, title, body, head, base string) (string, error) {
 	var pr struct {
 		HTMLURL string `json:"html_url"`
@@ -93,10 +124,46 @@ func (c *RESTClient) CreatePR(ctx context.Context, repo, title, body, head, base
 		"head":  head,
 		"base":  base,
 	}, &pr)
+	// 422 is also what GitHub answers when a PR for this head already
+	// exists: a previous reconcile opened it but crashed before recording
+	// the URL. Reuse that PR instead of failing the run.
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusUnprocessableEntity {
+		if existing, lookupErr := c.openPRFor(ctx, repo, head); lookupErr == nil && existing != "" {
+			return existing, nil
+		}
+	}
 	if err != nil {
 		return "", fmt.Errorf("creating PR for %s: %w", repo, err)
 	}
 	return pr.HTMLURL, nil
+}
+
+// openPRFor returns the URL of the open PR whose head is branch in repo,
+// or "" when there is none.
+func (c *RESTClient) openPRFor(ctx context.Context, repo, branch string) (string, error) {
+	owner, _, _ := strings.Cut(repo, "/")
+	query := url.Values{"head": {owner + ":" + branch}, "state": {"open"}}
+	var prs []struct {
+		HTMLURL string `json:"html_url"`
+	}
+	if err := c.do(ctx, http.MethodGet, fmt.Sprintf("/repos/%s/pulls?%s", repo, query.Encode()), nil, &prs); err != nil {
+		return "", err
+	}
+	if len(prs) == 0 {
+		return "", nil
+	}
+	return prs[0].HTMLURL, nil
+}
+
+// escapePath escapes each segment of a repository file path, keeping the
+// slashes between them.
+func escapePath(path string) string {
+	segments := strings.Split(path, "/")
+	for i, s := range segments {
+		segments[i] = url.PathEscape(s)
+	}
+	return strings.Join(segments, "/")
 }
 
 // APIError carries the GitHub status code so callers can branch on it.

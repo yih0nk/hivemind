@@ -45,6 +45,15 @@ const (
 	PhaseFailed           TriagePhase = "Failed"
 )
 
+// ApprovalDecision is the human decision recorded on a gated triage run.
+// +kubebuilder:validation:Enum=Approved;Rejected
+type ApprovalDecision string
+
+const (
+	ApprovalApproved ApprovalDecision = "Approved"
+	ApprovalRejected ApprovalDecision = "Rejected"
+)
+
 // IncidentTriageSpec is the user's request: what fired and where to look.
 type IncidentTriageSpec struct {
 	// alertName is the alert that triggered this triage (e.g. from Alertmanager).
@@ -107,6 +116,12 @@ type IncidentTriageStatus struct {
 	// approval, so a reviewer can see what they are approving via the CR.
 	// +optional
 	PendingProposal string `json:"pendingProposal,omitempty"`
+
+	// approval records the human decision on a run that required approval.
+	// Empty until a human decides; a report is only published when this is
+	// Approved, so a gated run can never open a PR without it.
+	// +optional
+	Approval ApprovalDecision `json:"approval,omitempty"`
 
 	// startTime is when agent dispatch began.
 	// +optional

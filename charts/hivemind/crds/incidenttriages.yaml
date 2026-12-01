@@ -105,6 +105,15 @@ spec:
                 description: agentOutputs maps agent name (log-triage, metrics-correlator,
                   ...) to its report.
                 type: object
+              approval:
+                description: |-
+                  approval records the human decision on a run that required approval.
+                  Empty until a human decides; a report is only published when this is
+                  Approved, so a gated run can never open a PR without it.
+                enum:
+                - Approved
+                - Rejected
+                type: string
               completionTime:
                 description: completionTime is when the triage run finished (success
                   or failure).
